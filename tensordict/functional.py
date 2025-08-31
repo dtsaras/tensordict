@@ -102,7 +102,6 @@ def pad_sequence(
     pad_dim: int = 0,
     padding_value: float = 0.0,
     out: T | None = None,
-    device: DeviceType | None = None,
     return_mask: bool | NestedKey = False,
 ) -> T:
     """Pads a list of tensordicts in order for them to be stacked together in a contiguous format.
@@ -140,12 +139,6 @@ def pad_sequence(
             device=None,
             is_shared=False)
     """
-    if device is not None:
-        warnings.warn(
-            "The device argument is ignored by this function and will be removed in v0.5. To cast your"
-            " result to a different device, call `tensordict.to(device)` instead."
-        )
-
     if not len(list_of_tensordicts):
         raise RuntimeError("list_of_tensordicts cannot be empty")
 
@@ -153,7 +146,7 @@ def pad_sequence(
         raise RuntimeError(
             "Expected 'return_mask=False' when list_of_tensordicts contains "
             "tensorclasses, but got 'return_mask=True'. If you want masks, "
-            "plase convert the tensorclasses to TensorDicts first."
+            "please convert the tensorclasses to TensorDicts first."
         )
 
     if not isinstance(return_mask, bool):
@@ -239,6 +232,151 @@ def pad_sequence(
         except Exception as err:
             raise RuntimeError(f"pad_sequence failed for key {key}") from err
     return out
+
+
+def pack_sequence(
+    list_of_tensordicts: Sequence[T],
+    pack_dim: int = 0,
+    cu_seqlens_key: NestedKey = "cu_seqlens",
+    max_seqlen_key: NestedKey = "max_seqlen",
+    out: T | None = None,
+) -> T:
+    """Packs a list of tensordicts in order for them to be stacked together in a contiguous format with no padding.
+
+    Args:
+        list_of_tensordicts (List[TensorDictBase]): the list of instances to pad and stack.
+        pack_dim (int, optional): the ``pad_dim`` indicates the dimension to pad all the keys in the tensordict.
+            Defaults to ``0``.
+        out (TensorDictBase, optional): if provided, the destination where the data will be
+            written.
+        cu_seqlens_key (NestedKey, optional): the key to use for the cu_seqlens entry. Defaults to ``"cu_seqlens"``.
+        max_seqlen_key (NestedKey, optional): the key to use for the max_seqlen entry. Defaults to ``"max_seqlen"``.
+
+    Examples:
+        >>> list_td = [
+        ...     TensorDict({"a": torch.zeros((2, 8)), "b": torch.zeros((6, 8))}, batch_size=[]),
+        ...     TensorDict({"a": torch.zeros((5, 8)), "b": torch.zeros((6, 8))}, batch_size=[]),
+        ...     ]
+        >>> packed_td = pack_sequence(list_td)
+        >>> print(packed_td)
+        TensorDict(
+            fields={
+                a: Tensor(shape=torch.Size([7, 8]), device=cpu, dtype=torch.float32, is_shared=False),
+                b: Tensor(shape=torch.Size([12, 8]), device=cpu, dtype=torch.float32, is_shared=False),
+                cu_seqlens: TensorDict(
+                    fields={
+                        a: Tensor(shape=torch.Size([]), device=cpu, dtype=torch.bool, is_shared=False),
+                        b: Tensor(shape=torch.Size([]), device=cpu, dtype=torch.bool, is_shared=False)},
+                    batch_size=torch.Size([]),
+                    device=None,
+                    is_shared=False)},
+                max_seqlen: TensorDict(
+                    fields={
+                        a: NonTensorData(5),
+                        b: NonTensorData(6)},
+                    batch_size=torch.Size([]),
+                    device=None,
+                    is_shared=False)},
+            batch_size=torch.Size([]),
+            device=None,
+            is_shared=False)
+    """
+    if not len(list_of_tensordicts):
+        raise RuntimeError("list_of_tensordicts cannot be empty")
+
+    if is_tensorclass(list_of_tensordicts[0]):
+        raise RuntimeError(
+            "pack_sequence() does not support tensorclasses. Please convert the tensorclasses to TensorDicts first."
+        )
+
+    cu_seqlens_key = unravel_key(cu_seqlens_key)
+    max_seqlen_key = unravel_key(max_seqlen_key)
+
+    # check that all tensordict match
+    keys = _check_keys(list_of_tensordicts, leaves_only=True, include_nested=True)
+    keys_copy = list(keys)
+
+    for key in keys_copy:
+        td = list_of_tensordicts[0]
+        item = td.get(key)
+
+        if is_non_tensor(item):
+            continue
+        tensor_shape = item.shape
+
+        if len(tensor_shape) == 0:
+            raise RuntimeError("Cannot pack scalars")
+
+        pos_pack_dim = pack_dim if pack_dim >= 0 else len(tensor_shape) + pack_dim
+
+        shape = td.shape
+
+        # if the pack_dim is past the batch_size of the TensorDict, we need to do not need to update batch_size
+        if pos_pack_dim >= td.ndim:
+            break
+
+        # track the common new sequence length to update batch_size accordingly
+        new_len = sum([t[key].size(pos_pack_dim) for t in list_of_tensordicts])
+        shape[pos_pack_dim] = new_len
+
+        # we only need to check the first tensor key
+        break
+
+    if out is None:
+        out = list_of_tensordicts[0].empty(recurse=True).reshape(torch.Size(shape))
+        for key in keys:
+            out.set(
+                unravel_key((cu_seqlens_key, key)),
+                torch.zeros(
+                    len(list_of_tensordicts) + 1,
+                    dtype=torch.int32,
+                    device=out.device
+                )
+            )
+            out.set(unravel_key((max_seqlen_key, key)), 0)
+
+    for key in keys:
+        try:
+            item0 = list_of_tensordicts[0][key]
+            if is_non_tensor(item0):
+                out.set(key, TensorDict.lazy_stack([td[key] for td in list_of_tensordicts]))
+                continue
+            tensor_shape = item0.shape
+            pos_pack_dim = (
+                (pack_dim if pack_dim >= 0 else len(tensor_shape) + pack_dim)
+                if len(tensor_shape) > 1
+                else 0  # handles the case when the masks are 1-dimensional
+            )
+
+            # pack tensors metadata
+            tensors = [td[key] for td in list_of_tensordicts]
+            seq_lens = [t.size(pos_pack_dim) for t in tensors]
+            max_seq_len = max(seq_lens)
+
+            torch.cumsum(
+                torch.tensor(seq_lens, dtype=torch.int32, device=item0.device),
+                dim=0,
+                out=out.get(unravel_key((cu_seqlens_key, key)))[1:]
+            )
+            out.set(
+                unravel_key((max_seqlen_key, key)),
+                max_seq_len,
+                in_place=True,
+            )
+
+            # pack tensors
+            out.set(
+                key,
+                torch.cat(tensors, dim=pos_pack_dim),
+                inplace=True,
+            )
+        except Exception as err:
+            raise RuntimeError(f"pad_sequence failed for key {key}") from err
+    return out
+
+
+def unpack_sequence():
+    pass
 
 
 def merge_tensordicts(
