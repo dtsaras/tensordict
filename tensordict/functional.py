@@ -12,7 +12,7 @@ from typing import Any, Callable, Dict, Mapping, Sequence
 import torch
 
 from tensordict._lazy import LazyStackedTensorDict
-from tensordict._td import TensorDict
+from tensordict._td import TensorDict, UnbatchedTensor, NonTensorData
 from tensordict.base import (
     _is_tensor_collection,
     CompatibleType,
@@ -327,13 +327,18 @@ def pack_sequence(
         for key in keys:
             out.set(
                 unravel_key((cu_seqlens_key, key)),
-                torch.zeros(
-                    len(list_of_tensordicts) + 1,
-                    dtype=torch.int32,
-                    device=out.device
+                UnbatchedTensor(
+                    torch.zeros(
+                        len(list_of_tensordicts) + 1,
+                        dtype=torch.int32,
+                        device=out.device
+                    )
                 )
             )
-            out.set(unravel_key((max_seqlen_key, key)), 0)
+            out.set(
+                unravel_key((max_seqlen_key, key)),
+                NonTensorData(0)
+            )
 
     for key in keys:
         try:
